@@ -1,0 +1,1607 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Road Planning App</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      font-family: 'Comic Sans MS', 'Comic Neue', cursive;
+      background: #22c55e;
+    }
+
+    #game-container {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+    }
+
+    #ui-overlay {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      background: rgba(255, 255, 255, 0.9);
+      padding: 15px;
+      border-radius: 12px;
+      border: 3px solid #1F2937;
+      box-shadow: 4px 4px 0px #1F2937;
+      z-index: 1000;
+    }
+
+    h2 {
+      margin: 0 0 10px 0;
+      color: #1F2937;
+      font-size: 20px;
+    }
+
+    .btn {
+      background: #3B82F6;
+      color: white;
+      border: 3px solid #1F2937;
+      padding: 8px 16px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-weight: bold;
+      margin: 5px 5px 5px 0;
+      box-shadow: 2px 2px 0px #1F2937;
+      font-family: 'Comic Sans MS', 'Comic Neue', cursive;
+      font-size: 14px;
+    }
+
+    .btn:hover {
+      background: #2563EB;
+      transform: translate(1px, 1px);
+      box-shadow: 1px 1px 0px #1F2937;
+    }
+
+    .btn:active {
+      transform: translate(2px, 2px);
+      box-shadow: 0px 0px 0px #1F2937;
+    }
+
+    .info {
+      margin: 10px 0 0 0;
+      font-size: 12px;
+      color: #6B7280;
+    }
+  </style>
+</head>
+<body>
+  <div id="game-container"></div>
+
+  <div id="ui-overlay">
+    <h2>Road Planner</h2>
+    <div style="font-weight: bold; margin-bottom: 10px; font-size: 16px;">
+      Mode: <span id="current-mode" style="color: #3B82F6;">Road</span>
+    </div>
+    <button class="btn" onclick="clearAll()">Clear All</button>
+    <button class="btn" onclick="toggleGrid()">Toggle Grid</button>
+    <p class="info">
+      <strong>R key:</strong> Road mode<br>
+      <strong>H key:</strong> House mode<br>
+      <br>
+      <strong>Road mode:</strong><br>
+      • Left-drag to draw roads<br>
+      • Right-drag to erase roads<br>
+      <br>
+      <strong>House mode:</strong><br>
+      • Left-click to place house<br>
+      • Right-click to remove house
+    </p>
+  </div>
+
+  <!-- Phaser 3 CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.70.0/dist/phaser.min.js"></script>
+
+  <script>
+    // ===================================================================
+    // 1. CONSTANTS AND CONFIGURATION
+    // ===================================================================
+
+    const STYLE = {
+      roadWidth: 48,           // Width of road in pixels
+      roadColor: 0x6B7280,     // Gray for road
+      borderWidth: 4,          // Bold outline
+      borderColor: 0x1F2937,   // Dark gray/black
+      markingColor: 0xFBBF24,  // Yellow
+      markingDash: 8,          // Dash length
+      markingGap: 8,           // Gap between dashes
+      cornerRadius: 24,        // Radius for rounded corners
+      backgroundColor: 0x86EFAC, // Light green for grass
+      gridColor: 0xCCCCCC,     // Grid line color
+      gridAlpha: 0.3           // Grid transparency
+    };
+
+    const DIRECTIONS = {
+      N:  { dx: 0,  dy: -1 },
+      NE: { dx: 1,  dy: -1 },
+      E:  { dx: 1,  dy: 0 },
+      SE: { dx: 1,  dy: 1 },
+      S:  { dx: 0,  dy: 1 },
+      SW: { dx: -1, dy: 1 },
+      W:  { dx: -1, dy: 0 },
+      NW: { dx: -1, dy: -1 }
+    };
+
+    const placementMode = {
+      current: 'road',
+      ROAD: 'road',
+      HOUSE: 'house'
+    };
+
+    const gridData = {
+      width: 20,               // Grid columns
+      height: 15,              // Grid rows
+      cellSize: 64,            // Pixels per cell
+      roads: new Map(),        // Key: "x,y", Value: RoadCell object
+      segments: new Map(),     // NEW: Key: segment ID, Value: RoadSegment object
+      houses: new Map(),       // Key: "x,y", Value: House object
+      showGrid: true,          // Grid visibility toggle
+
+      // NEW: Helper methods for segment management
+      getSegmentsForCell(x, y) {
+        const result = [];
+        this.segments.forEach(segment => {
+          if (segment.connectsToCell(x, y)) {
+            result.push(segment);
+          }
+        });
+        return result;
+      },
+
+      hasSegment(x1, y1, x2, y2) {
+        const testSegment = new RoadSegment(x1, y1, x2, y2, '');
+        for (let segment of this.segments.values()) {
+          if (segment.equals(testSegment)) return true;
+        }
+        return false;
+      },
+
+      addSegment(x1, y1, x2, y2) {
+        if (this.hasSegment(x1, y1, x2, y2)) return null;
+
+        const type = determineSegmentType(x1, y1, x2, y2);
+        const segment = new RoadSegment(x1, y1, x2, y2, type);
+        this.segments.set(segment.id, segment);
+
+        // Ensure both cells exist
+        if (!this.roads.has(`${x1},${y1}`)) {
+          placeRoad(x1, y1);
+        }
+        if (!this.roads.has(`${x2},${y2}`)) {
+          placeRoad(x2, y2);
+        }
+
+        return segment;
+      },
+
+      removeSegment(segmentId) {
+        return this.segments.delete(segmentId);
+      }
+    };
+
+    // Global reference to scene (set in create())
+    let gameScene = null;
+
+    // ===================================================================
+    // 2. DATA STRUCTURES
+    // ===================================================================
+
+    class RoadCell {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.neighbors = {
+          N: false,
+          NE: false,
+          E: false,
+          SE: false,
+          S: false,
+          SW: false,
+          W: false,
+          NW: false
+        };
+        this.segments = [];  // NEW: Array of segment IDs connected to this cell
+        this.roadType = null;
+        this.graphics = null;  // Will store the graphics object for this cell
+      }
+
+      // NEW: Update road type based on explicit segments
+      updateRoadTypeFromSegments() {
+        if (this.segments.length === 0) {
+          this.roadType = 'SINGLE';
+          return;
+        }
+
+        // Get directions from segments
+        const directions = [];
+        this.segments.forEach(segmentId => {
+          const segment = gridData.segments.get(segmentId);
+          if (segment) {
+            const other = segment.getOtherEnd(this.x, this.y);
+            if (other) {
+              const dx = other.x - this.x;
+              const dy = other.y - this.y;
+              const dir = getDirectionFromDelta(dx, dy);
+              if (dir) directions.push(dir);
+            }
+          }
+        });
+
+        // Classify based on directions
+        this.roadType = classifyByDirections(directions);
+      }
+    }
+
+    class RoadSegment {
+      constructor(x1, y1, x2, y2, type) {
+        this.x1 = x1;
+        this.y1 = y1;
+        this.x2 = x2;
+        this.y2 = y2;
+        this.type = type;  // 'horizontal', 'vertical', 'diagonal-ne-sw', 'diagonal-nw-se'
+        this.id = `${x1},${y1}-${x2},${y2}`;
+      }
+
+      connectsToCell(x, y) {
+        return (this.x1 === x && this.y1 === y) || (this.x2 === x && this.y2 === y);
+      }
+
+      getOtherEnd(x, y) {
+        if (this.x1 === x && this.y1 === y) return { x: this.x2, y: this.y2 };
+        if (this.x2 === x && this.y2 === y) return { x: this.x1, y: this.y1 };
+        return null;
+      }
+
+      equals(other) {
+        return (this.x1 === other.x1 && this.y1 === other.y1 &&
+                this.x2 === other.x2 && this.y2 === other.y2) ||
+               (this.x1 === other.x2 && this.y1 === other.y2 &&
+                this.x2 === other.x1 && this.y2 === other.y1);
+      }
+    }
+
+    class House {
+      constructor(x, y) {
+        this.x = x;
+        this.y = y;
+        this.graphics = null;
+      }
+    }
+
+    // ===================================================================
+    // 3. UTILITY FUNCTIONS
+    // ===================================================================
+
+    function getCell(x, y) {
+      return gridData.roads.get(`${x},${y}`);
+    }
+
+    function areOpposite(dir1, dir2) {
+      const opposites = {
+        'N': 'S', 'S': 'N',
+        'E': 'W', 'W': 'E',
+        'NE': 'SW', 'SW': 'NE',
+        'NW': 'SE', 'SE': 'NW'
+      };
+      return opposites[dir1] === dir2;
+    }
+
+    // NEW: Get direction from delta coordinates
+    function getDirectionFromDelta(dx, dy) {
+      if (dx === 0 && dy === -1) return 'N';
+      if (dx === 1 && dy === -1) return 'NE';
+      if (dx === 1 && dy === 0) return 'E';
+      if (dx === 1 && dy === 1) return 'SE';
+      if (dx === 0 && dy === 1) return 'S';
+      if (dx === -1 && dy === 1) return 'SW';
+      if (dx === -1 && dy === 0) return 'W';
+      if (dx === -1 && dy === -1) return 'NW';
+      return null;
+    }
+
+    // NEW: Determine segment type from coordinates
+    function determineSegmentType(x1, y1, x2, y2) {
+      const dx = x2 - x1;
+      const dy = y2 - y1;
+
+      if (dx === 0) return 'vertical';
+      if (dy === 0) return 'horizontal';
+      if (dx === dy) return 'diagonal-nw-se';
+      return 'diagonal-ne-sw';
+    }
+
+    // NEW: Classify road type from segment directions (replaces old neighbor-based logic)
+    function classifyByDirections(directions) {
+      const count = directions.length;
+
+      if (count === 0) return 'SINGLE';
+      if (count === 1) return 'DEAD_END_' + directions[0];
+      if (count === 2) {
+        const [dir1, dir2] = directions;
+        if (areOpposite(dir1, dir2)) {
+          return 'STRAIGHT_' + [dir1, dir2].sort().join('_');
+        }
+        // Two separate drags = intersection, NOT corner
+        return 'INTERSECTION_' + directions.sort().join('_');
+      }
+      if (count === 3) return 'T_JUNCTION_' + directions.sort().join('_');
+      return 'INTERSECTION_' + directions.sort().join('_');
+    }
+
+    // OLD classification functions - kept for backward compatibility during migration
+    // Old neighbor-based classification functions - OBSOLETE with segment-based system
+    // Now using classifyByDirections() instead (defined in Phase 1 data model section)
+
+    // ===================================================================
+    // 4. GRID MANAGEMENT
+    // ===================================================================
+
+    function placeRoad(x, y) {
+      const key = `${x},${y}`;
+
+      // Check if a house exists at this location
+      if (gridData.houses.has(key)) {
+        console.log('Cannot place road on house');
+        return null;
+      }
+
+      if (!gridData.roads.has(key)) {
+        const cell = new RoadCell(x, y);
+        gridData.roads.set(key, cell);
+        return cell;
+      }
+      return null;
+    }
+
+    function removeRoad(x, y) {
+      const key = `${x},${y}`;
+      const cell = gridData.roads.get(key);
+
+      if (cell && cell.graphics) {
+        cell.graphics.destroy();
+      }
+
+      gridData.roads.delete(key);
+    }
+
+    // Old neighbor update functions - OBSOLETE with segment-based system
+    // Cells now update their road type based on segments using updateRoadTypeFromSegments()
+
+    function rerenderCell(x, y) {
+      const cell = getCell(x, y);
+      if (!cell || !gameScene) return;
+
+      gameScene.roadRenderer.drawRoad(cell);
+    }
+
+    function rerenderAdjacentCells(x, y) {
+      Object.values(DIRECTIONS).forEach(({dx, dy}) => {
+        const neighborX = x + dx;
+        const neighborY = y + dy;
+        rerenderCell(neighborX, neighborY);
+      });
+    }
+
+    // ===================================================================
+    // 5. RENDERING
+    // ===================================================================
+
+    class RoadRenderer {
+      constructor(scene) {
+        this.scene = scene;
+      }
+
+      drawRoad(cell) {
+        const x = cell.x * gridData.cellSize + gridData.cellSize / 2;
+        const y = cell.y * gridData.cellSize + gridData.cellSize / 2;
+
+        // Clear previous drawing for this cell
+        if (cell.graphics) {
+          cell.graphics.clear();
+        } else {
+          cell.graphics = this.scene.add.graphics();
+        }
+
+        const g = cell.graphics;
+
+        // Route to appropriate drawing function based on road type
+        if (!cell.roadType) return;
+
+        if (cell.roadType === 'SINGLE') {
+          this.drawSingle(g, x, y);
+        } else if (cell.roadType.startsWith('DEAD_END')) {
+          this.drawDeadEnd(g, x, y, cell.roadType);
+        } else if (cell.roadType.startsWith('STRAIGHT_N_S') || cell.roadType.startsWith('STRAIGHT_S_N')) {
+          this.drawStraightVertical(g, x, y);
+        } else if (cell.roadType.startsWith('STRAIGHT_E_W') || cell.roadType.startsWith('STRAIGHT_W_E')) {
+          this.drawStraightHorizontal(g, x, y);
+        } else if (cell.roadType.startsWith('STRAIGHT_NE_SW') || cell.roadType.startsWith('STRAIGHT_SW_NE')) {
+          this.drawDiagonalNESW(g, x, y);
+        } else if (cell.roadType.startsWith('STRAIGHT_NW_SE') || cell.roadType.startsWith('STRAIGHT_SE_NW')) {
+          this.drawDiagonalNWSE(g, x, y);
+        } else if (cell.roadType.startsWith('INTERSECTION') && cell.segments.length === 2) {
+          // Check if it's a corner (2 perpendicular segments) or true intersection
+          if (this.isCorner(cell)) {
+            this.drawCorner(g, x, y, cell);
+          } else {
+            this.drawIntersection(g, x, y, cell);
+          }
+        } else {
+          // 3+ segments or other patterns = intersection
+          this.drawIntersection(g, x, y, cell);
+        }
+      }
+
+      drawSingle(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+
+        // Draw border
+        g.lineStyle(STYLE.borderWidth, STYLE.borderColor);
+        g.strokeCircle(x, y, hw + STYLE.borderWidth/2);
+
+        // Draw road fill
+        g.fillStyle(STYLE.roadColor);
+        g.fillCircle(x, y, hw);
+      }
+
+      drawDeadEnd(g, x, y, roadType) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Extract direction from road type (e.g., "DEAD_END_N" -> "N")
+        const direction = roadType.split('_')[2];
+        const dirData = DIRECTIONS[direction];
+
+        if (!dirData) {
+          this.drawPlaceholder(g, x, y);
+          return;
+        }
+
+        const { dx, dy } = dirData;
+
+        // Draw road extending from center to edge, with rounded cap at center
+        if (dx === 0) {
+          // Vertical dead end (N or S)
+          const startY = dy > 0 ? y : y - cs/2;
+          const height = cs/2;
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(x - hw - STYLE.borderWidth, startY, STYLE.roadWidth + STYLE.borderWidth * 2, height);
+
+          // Draw road
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(x - hw, startY, STYLE.roadWidth, height);
+
+          // Draw rounded cap at the center
+          g.fillStyle(STYLE.borderColor);
+          g.fillCircle(x, y, hw + STYLE.borderWidth);
+          g.fillStyle(STYLE.roadColor);
+          g.fillCircle(x, y, hw);
+        } else if (dy === 0) {
+          // Horizontal dead end (E or W)
+          const startX = dx > 0 ? x : x - cs/2;
+          const width = cs/2;
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(startX, y - hw - STYLE.borderWidth, width, STYLE.roadWidth + STYLE.borderWidth * 2);
+
+          // Draw road
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(startX, y - hw, width, STYLE.roadWidth);
+
+          // Draw rounded cap at the center
+          g.fillStyle(STYLE.borderColor);
+          g.fillCircle(x, y, hw + STYLE.borderWidth);
+          g.fillStyle(STYLE.roadColor);
+          g.fillCircle(x, y, hw);
+        } else {
+          // Diagonal dead end (NE, NW, SE, SW)
+          const angle = Math.atan2(dy, dx);
+          const perpAngle = angle + Math.PI/2;
+
+          const offsetX = Math.cos(perpAngle) * hw;
+          const offsetY = Math.sin(perpAngle) * hw;
+
+          const borderOffsetX = Math.cos(perpAngle) * (hw + STYLE.borderWidth);
+          const borderOffsetY = Math.sin(perpAngle) * (hw + STYLE.borderWidth);
+
+          const endX = x + dx * cs/2;
+          const endY = y + dy * cs/2;
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.beginPath();
+          g.moveTo(x + borderOffsetX, y + borderOffsetY);
+          g.lineTo(x - borderOffsetX, y - borderOffsetY);
+          g.lineTo(endX - borderOffsetX, endY - borderOffsetY);
+          g.lineTo(endX + borderOffsetX, endY + borderOffsetY);
+          g.closePath();
+          g.fillPath();
+
+          // Draw road
+          g.fillStyle(STYLE.roadColor);
+          g.beginPath();
+          g.moveTo(x + offsetX, y + offsetY);
+          g.lineTo(x - offsetX, y - offsetY);
+          g.lineTo(endX - offsetX, endY - offsetY);
+          g.lineTo(endX + offsetX, endY + offsetY);
+          g.closePath();
+          g.fillPath();
+
+          // Draw rounded cap at the center
+          g.fillStyle(STYLE.borderColor);
+          g.fillCircle(x, y, hw + STYLE.borderWidth);
+          g.fillStyle(STYLE.roadColor);
+          g.fillCircle(x, y, hw);
+        }
+      }
+
+      // Corner detection and rendering methods
+      isCorner(cell) {
+        if (cell.segments.length !== 2) return false;
+
+        // Get the two segment directions
+        const directions = [];
+        cell.segments.forEach(segmentId => {
+          const segment = gridData.segments.get(segmentId);
+          if (segment) {
+            const other = segment.getOtherEnd(cell.x, cell.y);
+            if (other) {
+              const dx = other.x - cell.x;
+              const dy = other.y - cell.y;
+              const dir = getDirectionFromDelta(dx, dy);
+              if (dir) directions.push(dir);
+            }
+          }
+        });
+
+        if (directions.length !== 2) return false;
+
+        // Check if the two directions are perpendicular
+        const [dir1, dir2] = directions;
+        return this.arePerpendicular(dir1, dir2);
+      }
+
+      arePerpendicular(dir1, dir2) {
+        // Cardinal perpendiculars: N-E, N-W, S-E, S-W, E-N, E-S, W-N, W-S
+        const cardinalPerpendiculars = [
+          ['N', 'E'], ['N', 'W'], ['S', 'E'], ['S', 'W'],
+          ['E', 'N'], ['E', 'S'], ['W', 'N'], ['W', 'S']
+        ];
+
+        // Diagonal perpendiculars: NE-NW, NE-SE, NW-NE, NW-SW, SE-NE, SE-SW, SW-NW, SW-SE
+        const diagonalPerpendiculars = [
+          ['NE', 'NW'], ['NE', 'SE'], ['NW', 'NE'], ['NW', 'SW'],
+          ['SE', 'NE'], ['SE', 'SW'], ['SW', 'NW'], ['SW', 'SE']
+        ];
+
+        const pair = [dir1, dir2];
+
+        return cardinalPerpendiculars.some(([a, b]) =>
+          (pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a)
+        ) || diagonalPerpendiculars.some(([a, b]) =>
+          (pair[0] === a && pair[1] === b) || (pair[0] === b && pair[1] === a)
+        );
+      }
+
+      drawCorner(g, x, y, cell) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Get the two segment directions
+        const directions = [];
+        cell.segments.forEach(segmentId => {
+          const segment = gridData.segments.get(segmentId);
+          if (segment) {
+            const other = segment.getOtherEnd(cell.x, cell.y);
+            if (other) {
+              const dx = other.x - cell.x;
+              const dy = other.y - cell.y;
+              const dir = getDirectionFromDelta(dx, dy);
+              if (dir) directions.push(dir);
+            }
+          }
+        });
+
+        if (directions.length !== 2) {
+          // Fallback to intersection
+          this.drawIntersection(g, x, y, cell);
+          return;
+        }
+
+        const [dir1, dir2] = directions;
+
+        // Determine if this is a cardinal corner or diagonal corner
+        const isCardinal = this.isCardinalDirection(dir1) && this.isCardinalDirection(dir2);
+
+        if (isCardinal) {
+          this.drawCardinalCorner(g, x, y, dir1, dir2, hw, cs);
+        } else {
+          // For diagonal corners, use simpler rendering for now
+          this.drawIntersection(g, x, y, cell);
+        }
+      }
+
+      isCardinalDirection(dir) {
+        return ['N', 'E', 'S', 'W'].includes(dir);
+      }
+
+      drawCardinalCorner(g, x, y, dir1, dir2, hw, cs) {
+        const sorted = [dir1, dir2].sort().join('_');
+        const radius = STYLE.roadWidth + hw / 3 + 2;  // ~58px for proper alignment
+
+        let startAngle, endAngle, centerX, centerY;
+
+        // Position arc center at the appropriate corner of the cell
+        if (sorted === 'E_N') {
+          // Top-right corner
+          centerX = x + cs/2;
+          centerY = y - cs/2;
+          startAngle = Math.PI / 2;
+          endAngle = Math.PI;
+        } else if (sorted === 'N_W') {
+          // Top-left corner
+          centerX = x - cs/2;
+          centerY = y - cs/2;
+          startAngle = 0;
+          endAngle = Math.PI / 2;
+        } else if (sorted === 'S_W') {
+          // Bottom-left corner
+          centerX = x - cs/2;
+          centerY = y + cs/2;
+          startAngle = -Math.PI / 2;
+          endAngle = 0;
+        } else if (sorted === 'E_S') {
+          // Bottom-right corner
+          centerX = x + cs/2;
+          centerY = y + cs/2;
+          startAngle = Math.PI;
+          endAngle = Math.PI * 1.5;
+        }
+
+        // Draw filled quarter-circle with rounded inner corner (gray road)
+        const innerRadius = 5;  // Small radius for inner corner curve
+        g.fillStyle(STYLE.roadColor);
+        g.beginPath();
+        g.arc(centerX, centerY, radius, startAngle, endAngle);
+        g.arc(centerX, centerY, innerRadius, endAngle, startAngle, true);
+        g.closePath();
+        g.fillPath();
+
+        // Draw black border on both curved edges
+        g.lineStyle(STYLE.borderWidth, STYLE.borderColor);
+        g.beginPath();
+        g.arc(centerX, centerY, radius, startAngle, endAngle);
+        g.strokePath();
+        g.beginPath();
+        g.arc(centerX, centerY, innerRadius, startAngle, endAngle);
+        g.strokePath();
+
+        // Draw quarter-circle dashed line
+        this.drawCornerDashedLine(g, x, y, dir1, dir2, hw, centerX, centerY);
+      }
+
+      drawCornerDashedLine(g, x, y, dir1, dir2, hw, centerX, centerY) {
+        // Draw a simple quarter-circle dashed line through the corner
+        const sorted = [dir1, dir2].sort().join('_');
+        const radius = hw + 7;  // Offset from center to avoid inner corner
+
+        let startAngle, endAngle;
+
+        // Quarter-circle in the appropriate quadrant
+        if (sorted === 'E_N') {
+          startAngle = Math.PI / 2;
+          endAngle = Math.PI;
+        } else if (sorted === 'N_W') {
+          startAngle = 0;
+          endAngle = Math.PI / 2;
+        } else if (sorted === 'S_W') {
+          startAngle = -Math.PI / 2;
+          endAngle = 0;
+        } else if (sorted === 'E_S') {
+          startAngle = Math.PI;
+          endAngle = Math.PI * 1.5;
+        }
+
+        // Draw dashed quarter-circle
+        g.lineStyle(2, STYLE.markingColor);
+
+        const arcLength = Math.abs(endAngle - startAngle) * radius;
+        const dashCount = Math.floor(arcLength / (STYLE.markingDash + STYLE.markingGap));
+        const angleStep = (endAngle - startAngle) / dashCount;
+        const dashAngle = angleStep * (STYLE.markingDash / (STYLE.markingDash + STYLE.markingGap));
+
+        for (let i = 0; i < dashCount; i++) {
+          const angle1 = startAngle + angleStep * i;
+          const angle2 = angle1 + dashAngle;
+
+          g.beginPath();
+          g.arc(centerX, centerY, radius, angle1, angle2);
+          g.strokePath();
+        }
+      }
+
+      drawIntersection(g, x, y, cell) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Draw each arm based on segments connected to this cell
+        cell.segments.forEach(segmentId => {
+          const segment = gridData.segments.get(segmentId);
+          if (segment) {
+            const other = segment.getOtherEnd(cell.x, cell.y);
+            if (other) {
+              const dx = other.x - cell.x;
+              const dy = other.y - cell.y;
+              const dir = getDirectionFromDelta(dx, dy);
+              if (dir) {
+                this.drawIntersectionArm(g, x, y, dir, hw, cs);
+              }
+            }
+          }
+        });
+
+        // Draw center circle to fill the intersection
+        g.fillStyle(STYLE.roadColor);
+        g.fillCircle(x, y, hw);
+      }
+
+      drawIntersectionArm(g, x, y, direction, hw, cs) {
+        const dirData = DIRECTIONS[direction];
+        if (!dirData) return;
+
+        const { dx, dy } = dirData;
+
+        // Calculate the end point at the cell edge
+        const endX = x + dx * cs/2;
+        const endY = y + dy * cs/2;
+
+        // For cardinal directions, draw rectangles
+        if (dx === 0) {
+          // Vertical arm (N or S)
+          const startY = dy > 0 ? y : y - cs/2;
+          const height = cs/2;
+
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(x - hw - STYLE.borderWidth, startY, STYLE.roadWidth + STYLE.borderWidth * 2, height);
+
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(x - hw, startY, STYLE.roadWidth, height);
+        } else if (dy === 0) {
+          // Horizontal arm (E or W)
+          const startX = dx > 0 ? x : x - cs/2;
+          const width = cs/2;
+
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(startX, y - hw - STYLE.borderWidth, width, STYLE.roadWidth + STYLE.borderWidth * 2);
+
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(startX, y - hw, width, STYLE.roadWidth);
+        } else {
+          // Diagonal arm (NE, NW, SE, SW)
+          const angle = Math.atan2(dy, dx);
+          const perpAngle = angle + Math.PI/2;
+
+          const offsetX = Math.cos(perpAngle) * hw;
+          const offsetY = Math.sin(perpAngle) * hw;
+
+          const borderOffsetX = Math.cos(perpAngle) * (hw + STYLE.borderWidth);
+          const borderOffsetY = Math.sin(perpAngle) * (hw + STYLE.borderWidth);
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.beginPath();
+          g.moveTo(x + borderOffsetX, y + borderOffsetY);
+          g.lineTo(x - borderOffsetX, y - borderOffsetY);
+          g.lineTo(endX - borderOffsetX, endY - borderOffsetY);
+          g.lineTo(endX + borderOffsetX, endY + borderOffsetY);
+          g.closePath();
+          g.fillPath();
+
+          // Draw road
+          g.fillStyle(STYLE.roadColor);
+          g.beginPath();
+          g.moveTo(x + offsetX, y + offsetY);
+          g.lineTo(x - offsetX, y - offsetY);
+          g.lineTo(endX - offsetX, endY - offsetY);
+          g.lineTo(endX + offsetX, endY + offsetY);
+          g.closePath();
+          g.fillPath();
+        }
+      }
+
+      drawStraightVertical(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Draw border (outline)
+        g.fillStyle(STYLE.borderColor);
+        g.fillRect(
+          x - hw - STYLE.borderWidth,
+          y - cs/2,
+          STYLE.roadWidth + STYLE.borderWidth * 2,
+          cs
+        );
+
+        // Draw road fill
+        g.fillStyle(STYLE.roadColor);
+        g.fillRect(x - hw, y - cs/2, STYLE.roadWidth, cs);
+
+        // Draw center line markings
+        this.drawDashedLine(g, x, y - cs/2, x, y + cs/2);
+      }
+
+      drawStraightHorizontal(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Draw border (outline)
+        g.fillStyle(STYLE.borderColor);
+        g.fillRect(
+          x - cs/2,
+          y - hw - STYLE.borderWidth,
+          cs,
+          STYLE.roadWidth + STYLE.borderWidth * 2
+        );
+
+        // Draw road fill
+        g.fillStyle(STYLE.roadColor);
+        g.fillRect(x - cs/2, y - hw, cs, STYLE.roadWidth);
+
+        // Draw center line markings
+        this.drawDashedLine(g, x - cs/2, y, x + cs/2, y);
+      }
+
+      drawDiagonalNESW(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Calculate perpendicular offset for road width at 45 degrees
+        const angle = -Math.PI/4; // NE to SW
+        const perpAngle = angle + Math.PI/2;
+
+        const offsetX = Math.cos(perpAngle) * hw;
+        const offsetY = Math.sin(perpAngle) * hw;
+
+        const borderOffset = Math.cos(perpAngle) * (hw + STYLE.borderWidth);
+        const borderOffsetY = Math.sin(perpAngle) * (hw + STYLE.borderWidth);
+
+        // Draw border
+        g.fillStyle(STYLE.borderColor);
+        g.beginPath();
+        g.moveTo(x - cs/2 + borderOffset, y + cs/2 + borderOffsetY);
+        g.lineTo(x - cs/2 - borderOffset, y + cs/2 - borderOffsetY);
+        g.lineTo(x + cs/2 - borderOffset, y - cs/2 - borderOffsetY);
+        g.lineTo(x + cs/2 + borderOffset, y - cs/2 + borderOffsetY);
+        g.closePath();
+        g.fillPath();
+
+        // Draw road polygon
+        g.fillStyle(STYLE.roadColor);
+        g.beginPath();
+        g.moveTo(x - cs/2 + offsetX, y + cs/2 + offsetY);
+        g.lineTo(x - cs/2 - offsetX, y + cs/2 - offsetY);
+        g.lineTo(x + cs/2 - offsetX, y - cs/2 - offsetY);
+        g.lineTo(x + cs/2 + offsetX, y - cs/2 + offsetY);
+        g.closePath();
+        g.fillPath();
+      }
+
+      drawDiagonalNWSE(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+        const cs = gridData.cellSize;
+
+        // Calculate perpendicular offset for road width at 45 degrees
+        const angle = Math.PI/4; // NW to SE
+        const perpAngle = angle + Math.PI/2;
+
+        const offsetX = Math.cos(perpAngle) * hw;
+        const offsetY = Math.sin(perpAngle) * hw;
+
+        const borderOffset = Math.cos(perpAngle) * (hw + STYLE.borderWidth);
+        const borderOffsetY = Math.sin(perpAngle) * (hw + STYLE.borderWidth);
+
+        // Draw border
+        g.fillStyle(STYLE.borderColor);
+        g.beginPath();
+        g.moveTo(x - cs/2 - borderOffset, y - cs/2 + borderOffsetY);
+        g.lineTo(x - cs/2 + borderOffset, y - cs/2 - borderOffsetY);
+        g.lineTo(x + cs/2 + borderOffset, y + cs/2 - borderOffsetY);
+        g.lineTo(x + cs/2 - borderOffset, y + cs/2 + borderOffsetY);
+        g.closePath();
+        g.fillPath();
+
+        // Draw road polygon
+        g.fillStyle(STYLE.roadColor);
+        g.beginPath();
+        g.moveTo(x - cs/2 - offsetX, y - cs/2 + offsetY);
+        g.lineTo(x - cs/2 + offsetX, y - cs/2 - offsetY);
+        g.lineTo(x + cs/2 + offsetX, y + cs/2 - offsetY);
+        g.lineTo(x + cs/2 - offsetX, y + cs/2 + offsetY);
+        g.closePath();
+        g.fillPath();
+      }
+
+      drawDashedLine(g, x1, y1, x2, y2) {
+        g.lineStyle(2, STYLE.markingColor);
+
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        const segments = Math.floor(dist / (STYLE.markingDash + STYLE.markingGap));
+
+        const stepX = dx / dist * (STYLE.markingDash + STYLE.markingGap);
+        const stepY = dy / dist * (STYLE.markingDash + STYLE.markingGap);
+        const dashX = dx / dist * STYLE.markingDash;
+        const dashY = dy / dist * STYLE.markingDash;
+
+        for (let i = 0; i < segments; i++) {
+          const startX = x1 + stepX * i;
+          const startY = y1 + stepY * i;
+          g.lineBetween(startX, startY, startX + dashX, startY + dashY);
+        }
+      }
+
+      drawPlaceholder(g, x, y) {
+        const hw = STYLE.roadWidth / 2;
+
+        // Draw border
+        g.lineStyle(STYLE.borderWidth, STYLE.borderColor);
+        g.strokeRect(
+          x - hw - STYLE.borderWidth/2,
+          y - hw - STYLE.borderWidth/2,
+          STYLE.roadWidth + STYLE.borderWidth,
+          STYLE.roadWidth + STYLE.borderWidth
+        );
+
+        // Draw road fill
+        g.fillStyle(STYLE.roadColor);
+        g.fillRect(x - hw, y - hw, STYLE.roadWidth, STYLE.roadWidth);
+      }
+
+      // ===================================================================
+      // HOUSE RENDERING
+      // ===================================================================
+
+      drawHouse(house) {
+        let x = house.x * gridData.cellSize + gridData.cellSize / 2;
+        let y = house.y * gridData.cellSize + gridData.cellSize / 2;
+
+        // Create graphics object if needed
+        if (!house.graphics) {
+          house.graphics = this.scene.add.graphics();
+        }
+
+        const g = house.graphics;
+        g.clear();
+
+        // Find adjacent road to determine shift direction
+        const adjacentRoad = this.findAdjacentRoad(house);
+
+        // Shift house towards the road so driveway overlaps
+        const shiftAmount = 8; // Pixels to shift towards road
+        if (adjacentRoad) {
+          x += adjacentRoad.dx * shiftAmount;
+          y += adjacentRoad.dy * shiftAmount;
+        }
+
+        // Draw driveway if adjacent to road
+        if (adjacentRoad) {
+          this.drawDrivewayPath(g, x, y, adjacentRoad.dx, adjacentRoad.dy);
+        }
+
+        // Draw house building
+        this.drawBuilding(g, x, y);
+      }
+
+      findAdjacentRoad(house) {
+        // Check all 8 directions for adjacent roads, prefer cardinal directions
+        const cardinalDirs = ['N', 'S', 'E', 'W'];
+        const allDirs = ['N', 'S', 'E', 'W', 'NE', 'NW', 'SE', 'SW'];
+
+        // First check cardinal directions
+        for (const dir of cardinalDirs) {
+          const {dx, dy} = DIRECTIONS[dir];
+          const neighborX = house.x + dx;
+          const neighborY = house.y + dy;
+          if (gridData.roads.has(`${neighborX},${neighborY}`)) {
+            return {dir, dx, dy};
+          }
+        }
+
+        // Then check diagonals
+        for (const dir of allDirs) {
+          if (cardinalDirs.includes(dir)) continue;
+          const {dx, dy} = DIRECTIONS[dir];
+          const neighborX = house.x + dx;
+          const neighborY = house.y + dy;
+          if (gridData.roads.has(`${neighborX},${neighborY}`)) {
+            return {dir, dx, dy};
+          }
+        }
+
+        return null;
+      }
+
+      drawBuilding(g, x, y) {
+        const buildingSize = 40;
+        const halfSize = buildingSize / 2;
+
+        // Draw border
+        g.fillStyle(STYLE.borderColor);
+        g.fillRect(
+          x - halfSize - STYLE.borderWidth,
+          y - halfSize - STYLE.borderWidth,
+          buildingSize + STYLE.borderWidth * 2,
+          buildingSize + STYLE.borderWidth * 2
+        );
+
+        // Draw building (beige/tan color) - just a simple square
+        g.fillStyle(0xD4A574);
+        g.fillRect(x - halfSize, y - halfSize, buildingSize, buildingSize);
+      }
+
+      drawTrees(g, x, y) {
+        const cs = gridData.cellSize;
+        const treeRadius = 6;
+
+        // Place trees in corners of the cell
+        const treePositions = [
+          { x: x - cs / 2 + 10, y: y - cs / 2 + 10 },  // Top-left
+          { x: x + cs / 2 - 10, y: y - cs / 2 + 10 },  // Top-right
+        ];
+
+        treePositions.forEach(pos => {
+          // Tree trunk (small brown circle)
+          g.fillStyle(0x654321);
+          g.fillCircle(pos.x, pos.y, 2);
+
+          // Tree foliage (green circle with border)
+          g.fillStyle(STYLE.borderColor);
+          g.fillCircle(pos.x, pos.y - 3, treeRadius + 1);
+          g.fillStyle(0x2D5016);
+          g.fillCircle(pos.x, pos.y - 3, treeRadius);
+        });
+      }
+
+      drawDrivewayPath(g, x, y, dx, dy) {
+        const buildingSize = 40;
+        const halfSize = buildingSize / 2;
+        const cs = gridData.cellSize;
+        const drivewayWidth = cs / 2; // Half a square (32px for 64px cell)
+        const halfDriveway = drivewayWidth / 2;
+
+        // Calculate start point (edge of building) and end point (edge of cell)
+        let startX, startY, endX, endY;
+
+        if (dx === 0 && dy === -1) {
+          // North
+          startX = x;
+          startY = y - halfSize;
+          endX = x;
+          endY = y - cs / 2;
+        } else if (dx === 0 && dy === 1) {
+          // South
+          startX = x;
+          startY = y + halfSize;
+          endX = x;
+          endY = y + cs / 2;
+        } else if (dx === 1 && dy === 0) {
+          // East
+          startX = x + halfSize;
+          startY = y;
+          endX = x + cs / 2;
+          endY = y;
+        } else if (dx === -1 && dy === 0) {
+          // West
+          startX = x - halfSize;
+          startY = y;
+          endX = x - cs / 2;
+          endY = y;
+        } else {
+          // Diagonal - simplified straight line
+          startX = x + dx * halfSize * 0.7;
+          startY = y + dy * halfSize * 0.7;
+          endX = x + dx * cs / 2;
+          endY = y + dy * cs / 2;
+        }
+
+        // Draw driveway as a light gray rectangle
+        if (dx === 0) {
+          // Vertical driveway
+          const height = Math.abs(endY - startY);
+          const minY = Math.min(startY, endY);
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(x - halfDriveway - STYLE.borderWidth, minY, drivewayWidth + STYLE.borderWidth * 2, height);
+
+          // Draw driveway
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(x - halfDriveway, minY, drivewayWidth, height);
+        } else if (dy === 0) {
+          // Horizontal driveway
+          const width = Math.abs(endX - startX);
+          const minX = Math.min(startX, endX);
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.fillRect(minX, y - halfDriveway - STYLE.borderWidth, width, drivewayWidth + STYLE.borderWidth * 2);
+
+          // Draw driveway
+          g.fillStyle(STYLE.roadColor);
+          g.fillRect(minX, y - halfDriveway, width, drivewayWidth);
+        } else {
+          // Diagonal driveway - draw as angled rectangle
+          const angle = Math.atan2(dy, dx);
+          const perpAngle = angle + Math.PI / 2;
+
+          const offsetX = Math.cos(perpAngle) * halfDriveway;
+          const offsetY = Math.sin(perpAngle) * halfDriveway;
+
+          const borderOffsetX = Math.cos(perpAngle) * (halfDriveway + STYLE.borderWidth);
+          const borderOffsetY = Math.sin(perpAngle) * (halfDriveway + STYLE.borderWidth);
+
+          // Draw border
+          g.fillStyle(STYLE.borderColor);
+          g.beginPath();
+          g.moveTo(startX + borderOffsetX, startY + borderOffsetY);
+          g.lineTo(startX - borderOffsetX, startY - borderOffsetY);
+          g.lineTo(endX - borderOffsetX, endY - borderOffsetY);
+          g.lineTo(endX + borderOffsetX, endY + borderOffsetY);
+          g.closePath();
+          g.fillPath();
+
+          // Draw driveway
+          g.fillStyle(STYLE.roadColor);
+          g.beginPath();
+          g.moveTo(startX + offsetX, startY + offsetY);
+          g.lineTo(startX - offsetX, startY - offsetY);
+          g.lineTo(endX - offsetX, endY - offsetY);
+          g.lineTo(endX + offsetX, endY + offsetY);
+          g.closePath();
+          g.fillPath();
+        }
+      }
+    }
+
+    // ===================================================================
+    // 6. PHASER SCENE
+    // ===================================================================
+
+    class RoadPlanningScene extends Phaser.Scene {
+      constructor() {
+        super({ key: 'RoadPlanningScene' });
+        this.roadRenderer = null;
+        this.gridGraphics = null;
+        this.hoverGraphics = null;
+        this.currentHoverCell = { x: -1, y: -1 };
+
+        // NEW: Drag state for paint mode
+        this.dragState = {
+          isDragging: false,
+          startCell: null,
+          currentCell: null,
+          lastCell: null,
+          isRightClick: false
+        };
+      }
+
+      create() {
+        // Store global reference
+        gameScene = this;
+
+        // Set background
+        this.cameras.main.setBackgroundColor(STYLE.backgroundColor);
+
+        // Create graphics objects
+        this.gridGraphics = this.add.graphics();
+        this.hoverGraphics = this.add.graphics();
+
+        // Initialize renderer
+        this.roadRenderer = new RoadRenderer(this);
+
+        // Draw initial grid
+        this.drawGrid();
+
+        // Setup input - NEW: drag-based interaction
+        this.input.on('pointerdown', this.onDragStart, this);
+        this.input.on('pointermove', this.onDragMove, this);
+        this.input.on('pointerup', this.onDragEnd, this);
+
+        // Enable right-click
+        this.input.mouse.disableContextMenu();
+
+        // Setup keyboard controls for mode switching
+        this.input.keyboard.on('keydown-R', () => {
+          placementMode.current = placementMode.ROAD;
+          this.updateModeDisplay();
+          console.log('Switched to Road mode');
+        });
+
+        this.input.keyboard.on('keydown-H', () => {
+          placementMode.current = placementMode.HOUSE;
+          this.updateModeDisplay();
+          console.log('Switched to House mode');
+        });
+
+        console.log('Road Planning Scene initialized with drag mode!');
+      }
+
+      isValidCell(x, y) {
+        return x >= 0 && x < gridData.width && y >= 0 && y < gridData.height;
+      }
+
+      updateModeDisplay() {
+        const modeText = document.getElementById('current-mode');
+        if (modeText) {
+          modeText.textContent = placementMode.current === placementMode.ROAD ? 'Road' : 'House';
+          modeText.style.color = placementMode.current === placementMode.ROAD ? '#3B82F6' : '#EF4444';
+        }
+      }
+
+      onDragStart(pointer) {
+        const gridX = Math.floor(pointer.x / gridData.cellSize);
+        const gridY = Math.floor(pointer.y / gridData.cellSize);
+
+        if (!this.isValidCell(gridX, gridY)) return;
+
+        const isRightClick = pointer.rightButtonDown();
+
+        // Handle house mode separately
+        if (placementMode.current === placementMode.HOUSE) {
+          if (isRightClick) {
+            this.removeHouse(gridX, gridY);
+          } else {
+            this.placeHouse(gridX, gridY);
+          }
+          return; // Don't start drag for houses
+        }
+
+        // Road mode: existing drag logic
+        this.dragState = {
+          isDragging: true,
+          startCell: { x: gridX, y: gridY },
+          currentCell: { x: gridX, y: gridY },
+          lastCell: { x: gridX, y: gridY },
+          isRightClick: isRightClick
+        };
+
+        if (isRightClick) {
+          // Right-click: immediate removal
+          this.removeSegmentsAtCell(gridX, gridY);
+        }
+
+        console.log(`Drag started at (${gridX}, ${gridY}), right-click: ${isRightClick}`);
+      }
+
+      onDragMove(pointer) {
+        const gridX = Math.floor(pointer.x / gridData.cellSize);
+        const gridY = Math.floor(pointer.y / gridData.cellSize);
+
+        // Update hover highlight regardless of drag state
+        if (gridX !== this.currentHoverCell.x || gridY !== this.currentHoverCell.y) {
+          this.currentHoverCell = { x: gridX, y: gridY };
+          this.hoverGraphics.clear();
+
+          if (this.isValidCell(gridX, gridY)) {
+            const x = gridX * gridData.cellSize;
+            const y = gridY * gridData.cellSize;
+            this.hoverGraphics.fillStyle(0xFFFFFF, 0.2);
+            this.hoverGraphics.fillRect(x, y, gridData.cellSize, gridData.cellSize);
+            this.hoverGraphics.lineStyle(2, 0xFFFFFF, 0.5);
+            this.hoverGraphics.strokeRect(x, y, gridData.cellSize, gridData.cellSize);
+          }
+        }
+
+        // Handle dragging
+        if (!this.dragState.isDragging) return;
+        if (!this.isValidCell(gridX, gridY)) return;
+
+        // Check if we've moved to a new cell
+        if (gridX === this.dragState.currentCell.x && gridY === this.dragState.currentCell.y) {
+          return;
+        }
+
+        this.dragState.currentCell = { x: gridX, y: gridY };
+
+        if (this.dragState.isRightClick) {
+          // Right-click drag: remove as we go
+          this.removeSegmentsAtCell(gridX, gridY);
+        } else {
+          // Left-click drag: paint mode
+          this.paintDragSegment(gridX, gridY);
+        }
+      }
+
+      onDragEnd(pointer) {
+        if (!this.dragState.isDragging) return;
+
+        console.log('Drag ended');
+
+        // Reset state
+        this.dragState = {
+          isDragging: false,
+          startCell: null,
+          currentCell: null,
+          lastCell: null,
+          isRightClick: false
+        };
+      }
+
+      drawGrid() {
+        this.gridGraphics.clear();
+
+        if (!gridData.showGrid) return;
+
+        const g = this.gridGraphics;
+        g.lineStyle(1, STYLE.gridColor, STYLE.gridAlpha);
+
+        // Vertical lines
+        for (let x = 0; x <= gridData.width; x++) {
+          const px = x * gridData.cellSize;
+          g.lineBetween(px, 0, px, gridData.height * gridData.cellSize);
+        }
+
+        // Horizontal lines
+        for (let y = 0; y <= gridData.height; y++) {
+          const py = y * gridData.cellSize;
+          g.lineBetween(0, py, gridData.width * gridData.cellSize, py);
+        }
+
+        g.strokePath();
+      }
+
+      // OLD onGridClick method removed - replaced with drag-based interaction
+      // NEW methods: onDragStart, onDragMove, onDragEnd (defined above)
+
+      // Paint mode: create segments as we drag
+      paintDragSegment(toX, toY) {
+        const fromCell = this.dragState.lastCell;
+
+        // Check if adjacent (within 1 cell including diagonals)
+        const dx = Math.abs(toX - fromCell.x);
+        const dy = Math.abs(toY - fromCell.y);
+
+        if (dx <= 1 && dy <= 1 && (dx + dy) > 0) {
+          // Adjacent cells: create single segment
+          this.createSegmentBetweenCells(fromCell.x, fromCell.y, toX, toY);
+          this.dragState.lastCell = { x: toX, y: toY };
+        } else {
+          // Non-adjacent: create path
+          this.createPathBetweenCells(fromCell.x, fromCell.y, toX, toY);
+          this.dragState.lastCell = { x: toX, y: toY };
+        }
+      }
+
+      createSegmentBetweenCells(x1, y1, x2, y2) {
+        const segment = gridData.addSegment(x1, y1, x2, y2);
+
+        if (segment) {
+          // Update cell segment references
+          const cell1 = getCell(x1, y1);
+          const cell2 = getCell(x2, y2);
+
+          if (cell1 && !cell1.segments.includes(segment.id)) {
+            cell1.segments.push(segment.id);
+            cell1.updateRoadTypeFromSegments();
+            rerenderCell(x1, y1);
+          }
+
+          if (cell2 && !cell2.segments.includes(segment.id)) {
+            cell2.segments.push(segment.id);
+            cell2.updateRoadTypeFromSegments();
+            rerenderCell(x2, y2);
+          }
+
+          console.log(`Created segment: ${segment.id}`);
+        }
+      }
+
+      createPathBetweenCells(x1, y1, x2, y2) {
+        const path = this.calculateStraightPath(x1, y1, x2, y2);
+
+        // Create segments between consecutive cells in path
+        for (let i = 0; i < path.length - 1; i++) {
+          const from = path[i];
+          const to = path[i + 1];
+          this.createSegmentBetweenCells(from.x, from.y, to.x, to.y);
+        }
+      }
+
+      calculateStraightPath(x1, y1, x2, y2) {
+        const path = [];
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+
+        // Normalize direction to -1, 0, or 1
+        const stepX = dx === 0 ? 0 : (dx > 0 ? 1 : -1);
+        const stepY = dy === 0 ? 0 : (dy > 0 ? 1 : -1);
+
+        let currentX = x1;
+        let currentY = y1;
+        path.push({ x: currentX, y: currentY });
+
+        // Step towards target
+        while (currentX !== x2 || currentY !== y2) {
+          const remainingX = x2 - currentX;
+          const remainingY = y2 - currentY;
+
+          // Step diagonally if both dimensions have distance remaining
+          if (remainingX !== 0 && remainingY !== 0) {
+            currentX += stepX;
+            currentY += stepY;
+          } else if (remainingX !== 0) {
+            currentX += stepX;
+          } else {
+            currentY += stepY;
+          }
+
+          path.push({ x: currentX, y: currentY });
+        }
+
+        return path;
+      }
+
+      // Removal system: remove all segments connected to a cell
+      removeSegmentsAtCell(x, y) {
+        const cell = getCell(x, y);
+        if (!cell) return;
+
+        // Get all segment IDs connected to this cell (copy array)
+        const segmentIds = [...cell.segments];
+
+        console.log(`Removing ${segmentIds.length} segments from (${x}, ${y})`);
+
+        // Remove each segment
+        segmentIds.forEach(segmentId => {
+          this.removeSegment(segmentId);
+        });
+
+        // If cell has no more segments, remove it entirely
+        if (cell.segments.length === 0) {
+          removeRoad(x, y);
+        }
+      }
+
+      removeSegment(segmentId) {
+        const segment = gridData.segments.get(segmentId);
+        if (!segment) return;
+
+        // Remove from both connected cells
+        const cell1 = getCell(segment.x1, segment.y1);
+        const cell2 = getCell(segment.x2, segment.y2);
+
+        if (cell1) {
+          cell1.segments = cell1.segments.filter(id => id !== segmentId);
+          cell1.updateRoadTypeFromSegments();
+          rerenderCell(cell1.x, cell1.y);
+
+          // Remove cell if no segments remain
+          if (cell1.segments.length === 0) {
+            removeRoad(cell1.x, cell1.y);
+          }
+        }
+
+        if (cell2) {
+          cell2.segments = cell2.segments.filter(id => id !== segmentId);
+          cell2.updateRoadTypeFromSegments();
+          rerenderCell(cell2.x, cell2.y);
+
+          // Remove cell if no segments remain
+          if (cell2.segments.length === 0) {
+            removeRoad(cell2.x, cell2.y);
+          }
+        }
+
+        // Remove segment from storage
+        gridData.removeSegment(segmentId);
+
+        console.log(`Removed segment: ${segmentId}`);
+      }
+
+      // ===================================================================
+      // HOUSE PLACEMENT AND REMOVAL
+      // ===================================================================
+
+      placeHouse(x, y) {
+        const key = `${x},${y}`;
+
+        // Check if road exists at this location
+        if (gridData.roads.has(key)) {
+          console.log('Cannot place house on road');
+          return;
+        }
+
+        // Check if house already exists
+        if (gridData.houses.has(key)) {
+          console.log('House already exists here');
+          return;
+        }
+
+        // Create and render house
+        const house = new House(x, y);
+        gridData.houses.set(key, house);
+        this.roadRenderer.drawHouse(house);
+
+        console.log(`Placed house at (${x}, ${y})`);
+      }
+
+      removeHouse(x, y) {
+        const key = `${x},${y}`;
+        const house = gridData.houses.get(key);
+
+        if (house) {
+          if (house.graphics) {
+            house.graphics.destroy();
+          }
+          gridData.houses.delete(key);
+          console.log(`Removed house at (${x}, ${y})`);
+        }
+      }
+    }
+
+    // ===================================================================
+    // 7. UI FUNCTIONS
+    // ===================================================================
+
+    function clearAll() {
+      console.log('Clearing all roads and houses');
+
+      // Destroy all road graphics and clear the map
+      gridData.roads.forEach(cell => {
+        if (cell.graphics) {
+          cell.graphics.destroy();
+        }
+      });
+
+      gridData.roads.clear();
+      gridData.segments.clear();
+
+      // Destroy all house graphics and clear the map
+      gridData.houses.forEach(house => {
+        if (house.graphics) {
+          house.graphics.destroy();
+        }
+      });
+
+      gridData.houses.clear();
+    }
+
+    function toggleGrid() {
+      gridData.showGrid = !gridData.showGrid;
+      if (gameScene) {
+        gameScene.drawGrid();
+      }
+      console.log('Grid visibility:', gridData.showGrid);
+    }
+
+    // ===================================================================
+    // 8. PHASER INITIALIZATION
+    // ===================================================================
+
+    const config = {
+      type: Phaser.AUTO,
+      width: gridData.width * gridData.cellSize,
+      height: gridData.height * gridData.cellSize,
+      parent: 'game-container',
+      backgroundColor: STYLE.backgroundColor,
+      scene: RoadPlanningScene
+    };
+
+    const game = new Phaser.Game(config);
+
+    console.log('Road Planning App initialized!');
+    console.log('Grid size:', gridData.width, 'x', gridData.height);
+    console.log('Cell size:', gridData.cellSize, 'px');
+  </script>
+</body>
+</html>
